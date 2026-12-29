@@ -1,4 +1,10 @@
-//! ポリシーの判定。I/O を持たず、同じ入力には必ず同じ結果を返す。
+//! ポリシーの型、読み込み、検証、判定。I/O を持たず、同じ入力には必ず同じ結果を返す。
+
+mod document;
+mod egress;
+
+pub use document::{Agent, Policy, PolicyError, Resources, Runtime};
+pub use egress::{AllowRule, Credential, Denial, Destination, EgressRules};
 
 /// 操作の扱い。後ろの値ほど厳しい。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
