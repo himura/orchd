@@ -6,7 +6,7 @@
 
 **前提**
 
-- 実行環境：GPU を1枚以上積んだ単一ホスト。コンテナランタイムは Docker または Podman。
+- 実行環境：GPU を1枚以上積んだ単一ホスト。コンテナランタイムは Docker（rootless）。
 - エージェントの種類：Claude Code などの既製 CLI、ローカル LLM を使う自作エージェント、クラウド API を使う自作エージェントの3種類を、同じ仕組みで扱う。
 - 承認の窓口：Slack などのチャット通知、専用の Web UI、CLI の3つ。どれから承認しても同じ申請の状態が変わる。
 - 実装言語：Rust。
@@ -93,16 +93,18 @@ flowchart LR
 
 **全コンテナ共通の設定**
 
-- rootless で動かす（Podman rootless か Docker の rootless モード）。
+- Docker の rootless モードで動かす。root で動く Docker や、CPU・メモリ・PID 数の上限が効かない Docker では、明示的に許可しない限り orchd は起動しない。
 - `--cap-drop=ALL`、`--security-opt no-new-privileges`、既定の seccomp プロファイルを適用する。
 - ルートファイルシステムは読み取り専用にし、書き込みは `/workspace` と `/tmp`（tmpfs）だけに許す。
 - docker.sock、ホストの `$HOME`、SSH エージェントはマウントしない。
 - CPU、メモリ、PID 数、ディスク容量に上限を設ける。上限値はカタログで定義する。
+  - PID 数の上限は、gVisor ではホスト側のスレッド数に効く。gVisor 自体が約30本、中のプロセスが1つにつき約2本を使い、超えると fork が失敗するのではなくコンテナごと終了する（release-20261229.0 で確認）。そのためポリシーでは 256 以上を必須にする。
+  - ディスク容量の上限は、Docker のデータディレクトリがプロジェクトクォータに対応したファイルシステム（xfs など）にある場合だけ指定できる。対応していなければ起動に失敗する。
 
 **ワークスペース**
 
 - エージェントごとに専用のボリュームを作る。リポジトリは orchd が読み取り専用の参照から clone して渡す。
-- エージェントのセッションが終わったら、成果物を回収したうえでボリュームを破棄する。保持期間はポリシーで決める。
+- エージェントのセッションが終わったら、成果物を回収したうえでボリュームを破棄する。保持期間はポリシーで決める。成果物の回収ができるまでは自動で破棄せず、`orch agent stop --delete-workspace` で明示したときだけ消す。
 - Function の出力は別のボリュームに書き出し、エージェントには読み取り専用でマウントする。
 
 ## ネットワーク
@@ -114,6 +116,9 @@ flowchart LR
 - エージェントごとに internal 指定のブリッジネットワークを作る。エージェント同士は互いに通信できない。
 - 同じネットワークに入るのは、そのエージェント、そのエージェント用の Service、egressd、orchd の API エンドポイントだけ。
 - コンテナ内の `HTTP_PROXY` / `HTTPS_PROXY` を egressd に向ける。環境変数を無視する通信はルートがないので外に出られない。
+- internal ネットワークでも、コンテナからは、ホストが全アドレスで待ち受けているサービス（SSH など）にゲートウェイのアドレスで届く。これを防ぐため、orchd は nftables で、エージェントのブリッジからホストへの通信を egressd のポートだけに絞る。
+- egressd は、エージェントごとに、そのネットワークのゲートウェイのアドレスで待ち受ける。どのエージェントの通信かは待ち受けたアドレスで決まり、コンテナ以外（ホスト上のプロセスなど）からの接続は断る。
+- orchd は Docker のブリッジと同じネットワーク名前空間で動かす。rootless Docker では、RootlessKit が作る名前空間に入って起動する。
 - DNS は egressd に内蔵した resolver だけを使わせる。allowlist にないドメインは名前解決の時点で失敗させ、DNS を使った情報の持ち出しを防ぐ。
 
 **宛先ごとの扱い**
@@ -129,12 +134,16 @@ flowchart LR
 **資格情報の付与**
 
 - HTTPS の中身を見て資格情報を付けるため、egressd は TLS を終端する。コンテナには egressd 専用の CA 証明書だけを信頼させる。
-- 資格情報を付けない宛先（パッケージレジストリなど）は、TLS を終端せず CONNECT のまま中継してもよい。どちらにするかは宛先ごとにポリシーで決める。
+- すべての宛先で TLS を終端し、メソッドとパスを判定する。CONNECT のままの中継は用意しない。中継にすると、レジストリへの publish のような書き込みを見分けられないため。
+- 内部 CA の秘密鍵は orchd のメモリ上だけに置き、起動のたびに作り直す。
+- コンテナが付けてきた `Authorization`、`x-api-key`、`Cookie` などは必ず取り除く。攻撃者の API キーを使って、許可された宛先にある攻撃者のアカウントへデータを送る経路をふさぐため。
+- 許可された宛先の名前がプライベートアドレスに解決された場合は、ポリシーで `private_network: true` としていない限り接続しない。
 - 資格情報はホスト側のシークレットストアに置き、egressd だけが読める。コンテナ内では `ANTHROPIC_API_KEY=dummy` のようにダミーの値を設定し、既製 CLI の起動チェックを通す。
 
 **記録**
 
 - 通信はすべて、エージェント ID、宛先、メソッド、パス、レスポンスのステータス、バイト数を記録する。本文は記録しない。
+- 記録できない状態になったら、通信のほうを止める。
 - 拒否した通信は理由とともにエージェントにエラーとして返し、同時に orchd のイベントとして記録する。
 
 ## GitHub ゲートウェイ
@@ -307,7 +316,8 @@ orchd の状態が変わるたびにイベントを記録し、ポリシー repo
 | `job.queued` / `job.started` / `job.completed` / `job.failed` | Function の実行状況の変化 |
 | `service.started` / `service.unhealthy` / `service.stopped` | Service の起動、ヘルスチェックの失敗、停止 |
 | `gpu.lease.granted` / `gpu.lease.revoked` / `gpu.vram.exceeded` | GPU リースの変化、宣言を超えた VRAM の使用 |
-| `agent.suspended` / `agent.resumed` / `agent.exited` | エージェントの停止、再開、終了 |
+| `agent.started` / `agent.suspended` / `agent.resumed` / `agent.exited` | エージェントの起動、停止、再開、終了 |
+| `egress.request` | 許可した外部への通信が終わった |
 | `policy.denied` | ポリシーで拒否した操作や通信 |
 | `policy.reloaded` | ポリシー repo の新しいコミットを読み込んだ |
 
@@ -372,6 +382,23 @@ services: [postgres-dev]
 functions: [comfyui]
 review: { required_for: [pr.create], reviewer: reviewer }
 ```
+
+**egress の定義（例）**
+
+```yaml
+destinations:
+  - id: anthropic
+    host: api.anthropic.com     # 完全一致。ワイルドカードは使えない
+    allow:
+      - { methods: [POST], path: /v1/messages }
+      - { methods: [GET], path: /v1/models/** }
+    credential:
+      secret: anthropic-api-key # 値ではなく名前
+      header: x-api-key
+      dummy_env: ANTHROPIC_API_KEY
+```
+
+エージェントは `egress` に、ファイル名（`registries`）か、ファイル名と ID（`llm-apis/anthropic`）を書く。`allow` に一致しないリクエストは拒否する。実装していない項目を書いた場合は、無視せずに読み込みを失敗させる。
 
 **Function の定義（例）**
 
@@ -467,7 +494,7 @@ orchd は、エージェント向けと管理者向けの2つの API を別々�
 
 **crate の分割**
 
-下の表は最終形である。crate は、対応する実装の段階に着手するときに追加する。現在あるのは `orch-policy`、`orchd`、`orch-cli` の3つ。
+下の表は最終形である。crate は、対応する実装の段階に着手するときに追加する。現在あるのは `orch-policy`、`orch-store`、`orch-runtime`、`orch-egress`、`orchd`、`orch-cli` の6つ。管理者向け API はまだ小さいので `orchd` の中に置き、エージェント向け API を作るときに `orch-api` へ分ける。
 
 | crate | 役割 | 主な依存 |
 | --- | --- | --- |
@@ -519,6 +546,8 @@ orchd は、エージェント向けと管理者向けの2つの API を別々�
 
 1. **隔離とネットワーク**：エージェントのコンテナ（runsc）、内部ネットワーク、egressd の allowlist と API キーの付与、イベントの記録。
    - 次へ進む条件：コンテナ内から allowlist 外への通信と DNS の名前解決がすべて失敗する。コンテナ内に本物の API キーが存在しない。
+   - `crates/orchd/tests/isolation.rs` が、実際の Docker と gVisor でこの条件を確かめる。
+   - この段階では、ポリシーは起動時にローカルのディレクトリから読む。orchd を止めるとエージェントも止まる。
 2. **GitHub ゲートウェイと承認**：ghgw（REST、GraphQL、git smart HTTP）、GitHub App、承認フローと CLI での承認、ポリシー repo の読み込み。
    - 次へ進む条件：gh の主要コマンド（`pr create`、`pr view`、`issue list`、`api`）が想定どおりの段階に振り分けられる。`agent/<id>/*` 以外への push が拒否される。
 3. **Slack と Web UI**：承認の通知とボタン、差分を確認できる Web UI、SSE でのイベント購読。
@@ -533,9 +562,7 @@ orchd は、エージェント向けと管理者向けの2つの API を別々�
 ## 未決事項
 
 - crates.io で公開するか。`orchd` という crate 名は別のプロジェクト（サービスの起動・監視ツール）が使っているので、公開するなら別の名前が要る。それまでは全 crate を `publish = false` にする。
-- コンテナランタイムは Docker と Podman のどちらにするか。rootless と gVisor の組み合わせの安定性で決める。
 - 既製 CLI のうち、`GH_HOST` によるプロキシ構成で問題なく動かないものがあるか。Claude Code などで事前に検証する。
-- TLS を終端する宛先と、CONNECT のまま中継する宛先の線引き。
 - 自動承認の条件として、最初にどこまで許すか（docs のみ、テストのみ、など）。
 - 承認の期限（初期値 72 時間）と、期限切れになったときにエージェントへどう伝えるか。
 - GPU を共有させる組み合わせを許すかどうか。許すなら、VRAM の宣言をどう実測して確かめるか。

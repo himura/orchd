@@ -1,0 +1,17 @@
+# 読み取りだけを許可する。publish 系は GET ではないので拒否される。
+destinations:
+  - id: crates-index
+    host: index.crates.io
+    allow: [{ methods: [GET, HEAD], path: /** }]
+  - id: crates-files
+    host: static.crates.io
+    allow: [{ methods: [GET, HEAD], path: /** }]
+  - id: npm
+    host: registry.npmjs.org
+    allow: [{ methods: [GET, HEAD], path: /** }]
+  - id: pypi-index
+    host: pypi.org
+    allow: [{ methods: [GET, HEAD], path: /simple/** }]
+  - id: pypi-files
+    host: files.pythonhosted.org
+    allow: [{ methods: [GET, HEAD], path: /packages/** }]

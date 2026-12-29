@@ -1,0 +1,23 @@
+destinations:
+  - id: anthropic
+    host: api.anthropic.com
+    # ファイルのアップロードなど、ほかの API は通さない。
+    allow:
+      - { methods: [POST], path: /v1/messages }
+      - { methods: [POST], path: /v1/messages/count_tokens }
+      - { methods: [GET], path: /v1/models/** }
+    credential:
+      secret: anthropic-api-key
+      header: x-api-key
+      dummy_env: ANTHROPIC_API_KEY
+  - id: openai
+    host: api.openai.com
+    allow:
+      - { methods: [POST], path: /v1/responses }
+      - { methods: [POST], path: /v1/chat/completions }
+      - { methods: [GET], path: /v1/models/** }
+    credential:
+      secret: openai-api-key
+      header: authorization
+      prefix: "Bearer "
+      dummy_env: OPENAI_API_KEY

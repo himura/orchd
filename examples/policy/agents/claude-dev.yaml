@@ -1,0 +1,7 @@
+id: claude-dev
+kind: agent
+# 自分でビルドしたイメージの digest に置き換える。
+image: ghcr.io/example/agent-claude-code@sha256:0000000000000000000000000000000000000000000000000000000000000000
+runtime: runsc
+resources: { cpus: 4, memory: 8Gi, pids: 1024 }
+egress: [registries, llm-apis/anthropic]
